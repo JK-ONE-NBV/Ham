@@ -1,8 +1,5 @@
-# 2026/12/10
-# 2026/12/15
-
-# スキャンしたQSLカードをHAMLOG形式のファイル名に変換するツール
-
+# Created: 2026/12/12 19:11:50
+# Last modified: 2026/12/20 09:54:30
 
 import os
 
@@ -15,16 +12,24 @@ from ctypes import *
 from ctypes.wintypes import *
 from threading import Thread
 
+import keyboard
+
 import datetime
+import re
 
 import csv
 
-import keyboard
+import winocr
+import asyncio
+import threading
+from concurrent.futures import Future
 
-IMAGEDIR=r'C:\\'
+global _loop
+
+IMAGEDIR=r'C:\Hamlog'
 
 HAMLOG_CSV_DIR=b'C:\\Hamlog\\CSV'
-HAMLOG_CSV_FILE=b'20261212.csv'
+HAMLOG_CSV_FILE=datetime.datetime.strftime(datetime.datetime.now(), '%Y%m%d') + '.csv'
 
 global log, csvData
 
@@ -111,7 +116,7 @@ def correctCallsign(entry):
     # print(f'corrected: {corrected}')
     return corrected
 
-def checkCallsign(text):
+def checkCallsignPattern(text):
     rv = ''
     text = correctCallsign(text)
     for x in text:
@@ -120,15 +125,13 @@ def checkCallsign(text):
                 break
             rv += x
         else:
-            #
-            #  print(f'check char:{x} {hex(ord(x))}')
-            pass
+            print(f'check char:{x} {hex(ord(x))}')
     return rv
 
 def update_entry(text):
     """Entryウィジェットの値を書き換える"""
     # print(f'text: {text}')
-    cs = checkCallsign(text)
+    cs = checkCallsignPattern(text)
     callsign_setText(cs)
 
 def callsign_setText(txt):
@@ -136,6 +139,10 @@ def callsign_setText(txt):
     entry.delete(0, tk.END)
     entry.insert(0, txt)
     # ウィンドウを最前面に戻す（任意）
+    if len(txt) != 6:
+        entry.config(bg='yellow')
+    else:
+        entry.config(bg='white')
     entry.focus_set()
     root.lift()
 
@@ -150,6 +157,42 @@ def setFileName(name):
     widget = root.nametowidget('cFrame.fileName')
     widget.delete(0, tk.END)
     widget.insert(0, name)
+
+callsign_p = '([J78][A-Z][0-9IOΦ][A-Z]{2,})'
+callsign_p_c = re.compile(callsign_p)
+
+def checkCallsign(result):
+    if result is None :
+        return ''
+
+    c_result = callsign_p_c.findall(result.text)
+    txt = ''
+    if c_result is not None:
+        for txt in c_result:
+            # print(f"txt: {txt} {txt[2]}")
+            if txt[2] in 'I':
+                txt = txt[0:2] + '1' + txt[3:]
+                # print(f'called ')
+            if txt[2] in 'OΦ':
+                txt = txt[0:2] + '0' + txt[3:]
+            if txt == 'JK1NBV':
+                txt = ''
+            return txt
+    return txt
+
+async def getCallsignFromImage(img):
+    result = await winocr.recognize_pil(img, "ja")
+    # print(f'result: {result} {result.text}')
+    if result is None:
+        return ''
+    txt = checkCallsign(result)
+    return txt
+
+def update_ui(callsign):
+    callsign_setText(callsign)
+
+def handle_error(e):
+    print(f'OCR Error: {e}')
 
 # File が選択された場合の処理
 def on_select(event):
@@ -169,6 +212,7 @@ def on_select(event):
         widget.itemconfig(fileListIdx, bg='gray')
         value = widget.get(indices[0])  #
         img = Image.open(os.path.join(IMAGEDIR, value))
+        imgOcr = img
         img.thumbnail((960, 600), Image.Resampling.LANCZOS)
         photo = ImageTk.PhotoImage(img)
         # print("選択中:", value)
@@ -192,7 +236,17 @@ def on_select(event):
                         qslList_w.itemconfig(i, bg='papaya whip')
                         break
         else:
-            callsign_setText("")
+            future = run_async(getCallsignFromImage(img))
+
+            def _on_done(fut: Future):
+                try:
+                    callsign = fut.result()
+                except Exception as exc:
+                    root.after(0, lambda e=exc: handle_error(e))
+                    return
+                root.after(0, lambda c=callsign: update_ui(c))
+
+            future.add_done_callback(_on_done)
             clearQslList()
 
 def on_enter_pressed(event):
@@ -292,7 +346,7 @@ def on_searchQsl(event=None):
     callsign = callsign_w.get().upper()
     callsign_w.delete(0,tk.END)
     callsign_w.insert(0,callsign)
-    # print(f'{callsign}')
+    print(f'{callsign}')
     
     # listをクリアする
     list_w = root.nametowidget('rFrame.qslList')
@@ -341,8 +395,7 @@ def on_searchQsl(event=None):
 
         list_w.update_idletasks()
     except Exception as inst:
-        # print(inst.args)
-        pass
+        print(f'Error: {inst.args})
 
 def createCmd():
     s=''
@@ -532,6 +585,9 @@ def updateList():
 def on_closing():
     root.destroy()
 
+def run_async(coro) -> Future:
+    return asyncio.run_coroutine_threadsafe(coro, _loop)
+
 def initDb(csvFile):
     global log, csvData
 
@@ -541,10 +597,15 @@ def initDb(csvFile):
     # fieldnames を指定すると、1行目もデータとして読み込まれる
         csvData = list(csv.DictReader(f, fieldnames=columns))
 
- 
+def init_thread():
+    global _loop
+
+    _loop = asyncio.new_event_loop()
+    threading.Thread(target=_loop.run_forever, daemon=True).start()
+
 def init():
     # initDb()
-    pass
+    init_thread()
 
 def main():
     createUI()
